@@ -9,7 +9,7 @@ const { program } = require('commander');
 const fs = require('fs');
 const path = require('path');
 const { minimatch } = require('minimatch');
-const { loadSettings, resolveSettings, validateSettings, validateOptimizerSettings, generateDefaultConfig } = require('./settings');
+const { loadSettings, resolveSettings, validateSettings, validateOptimizerSettings, resolveOptimizerOptions, generateDefaultConfig } = require('./settings');
 const { convertEpub, getOutputPath, cleanup } = require('./converter');
 const { optimizeEpub } = require('./optimizer');
 
@@ -94,10 +94,14 @@ program
     .description('Optimize EPUB file(s) for e-paper devices')
     .option('-o, --output <path>', 'Output file or directory')
     .option('-c, --config <path>', 'Path to settings JSON file')
+    .option('--stable-pages', 'Generate CrossInk stable page metadata')
+    .option('--no-stable-pages', 'Disable stable page generation even with --chars-per-page')
+    .option('--chars-per-page <integer>', 'Set reference characters per page (1-10000). Enable generation.')
     .action(async (input, options) => {
         try {
             const settings = loadSettings(options.config);
-            const opts = settings.optimizer || {};
+            const opts = resolveOptimizerOptions(settings.optimizer || {}, options);
+            settings.optimizer = opts;
 
             const errors = validateOptimizerSettings(settings);
             if (errors.length > 0) {
@@ -153,6 +157,14 @@ async function optimizeSingleFile(inputPath, outputPath, opts) {
 
     console.log(`  Output: ${result.outputPath}`);
     console.log(`  Size: ${formatSize(result.originalSize)} -> ${formatSize(result.optimizedSize)} (${result.reductionPercent}% reduction)`);
+    logStablePageStatus(result.stablePageNumbers);
+}
+
+function logStablePageStatus(stats) {
+    if (!stats) return;
+    console.log(`  Stable pages: ${stats.referencePageCount} (${stats.referenceCharactersPerPage} characters/page)`);
+    console.log(`  Locations: ${stats.locationCount}`);
+    console.log('  Manifest: META-INF/x-locations.json');
 }
 
 /**
@@ -223,7 +235,9 @@ async function optimizeDirectory(inputDir, outputDir, opts) {
             const result = await optimizeEpub(file.absolute, outputPath, opts);
 
             console.log(`  Output: ${path.basename(result.outputPath)}`);
-            console.log(`  Size: ${formatSize(result.originalSize)} -> ${formatSize(result.optimizedSize)} (${result.reductionPercent}% reduction)\n`);
+            console.log(`  Size: ${formatSize(result.originalSize)} -> ${formatSize(result.optimizedSize)} (${result.reductionPercent}% reduction)`);
+            logStablePageStatus(result.stablePageNumbers);
+            console.log('');
             successCount++;
 
         } catch (err) {
@@ -260,13 +274,11 @@ async function convertSingleFile(inputPath, outputPath, settings) {
 }
 
 async function convertDirectory(inputDir, outputDir, settings) {
-    // Find all EPUB files
-    const files = fs.readdirSync(inputDir)
-        .filter(f => f.endsWith('.epub'))
-        .map(f => path.join(inputDir, f));
+    // Recursively find all EPUB files, preserving relative paths
+    const files = collectEpubFiles(inputDir, { recursive: true, include: '*.epub' }, inputDir);
 
     if (files.length === 0) {
-        console.error('No EPUB files found in directory');
+        console.error('No EPUB files found in directory (searched recursively)');
         process.exit(1);
     }
 
@@ -282,23 +294,26 @@ async function convertDirectory(inputDir, outputDir, settings) {
 
     console.log(`Converting ${files.length} EPUB file(s)...\n`);
 
+    const ext = settings.output.format === 'xtch' ? '.xtch' : '.xtc';
     let successCount = 0;
     let failCount = 0;
 
     for (let i = 0; i < files.length; i++) {
-        const inputPath = files[i];
-        const filename = path.basename(inputPath);
-        const outputPath = getOutputPath(inputPath, outputDir, settings.output.format);
+        const file = files[i];
+        const relNoExt = file.relative.slice(0, -path.extname(file.relative).length);
+        const outputPath = path.join(outputDir, relNoExt + ext);
 
-        console.log(`[${i + 1}/${files.length}] ${filename}`);
+        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+
+        console.log(`[${i + 1}/${files.length}] ${file.relative}`);
 
         try {
-            const result = await convertEpub(inputPath, outputPath, settings, (current, total) => {
+            const result = await convertEpub(file.absolute, outputPath, settings, (current, total) => {
                 const percent = Math.round((current / total) * 100);
                 process.stdout.write(`\r  Progress: ${current}/${total} pages (${percent}%)`);
             });
 
-            console.log(`\n  Output: ${path.basename(result.outputPath)}`);
+            console.log(`\n  Output: ${path.relative(outputDir, result.outputPath)}`);
             console.log(`  Pages: ${result.pageCount}\n`);
             successCount++;
 

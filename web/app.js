@@ -446,19 +446,11 @@ function drawStatusBar(imageData) {
     var data = imageData.data;
     var width = imageData.width;
     var height = imageData.height;
-    var position = progressPosition.value;
-    var edgeMargin = parseInt(statusEdgeMargin.value) || 0;
     var sideMargin = parseInt(statusSideMargin.value) || 0;
     var fontSize = parseInt(statusFontSize.value) || 14;
     var fullWidth = progressFullWidth.checked;
 
-    // Calculate status bar area
-    var barHeight = 6;
-    var textHeight = fontSize + 4;
-    var totalHeight = barHeight + textHeight + 4;
-    var startY = position === 'top' ? edgeMargin : height - totalHeight - edgeMargin;
-    var barY = position === 'top' ? startY + textHeight + 2 : startY;
-    var textY = position === 'top' ? startY : startY + barHeight + 2;
+    var { barHeight, textHeight, totalHeight, startY, barY, textY } = getStatusBarGeometry(height);
 
     var barStartX = fullWidth ? 0 : sideMargin;
     var barEndX = fullWidth ? width : width - sideMargin;
@@ -632,6 +624,25 @@ function drawStatusBar(imageData) {
     }
 }
 
+function getStatusBarGeometry(height) {
+    var edgeMargin = parseInt(statusEdgeMargin.value) || 0;
+    var barHeight = 6;
+    var textHeight = (parseInt(statusFontSize.value) || 14) + 4;
+    var barsHeight = barHeight + (showChapterProgress.checked ? barHeight + 2 : 0);
+    var totalHeight = barsHeight + textHeight + 4;
+    var top = progressPosition.value === 'top';
+    var startY = top ? edgeMargin : height - totalHeight - edgeMargin;
+    return {
+        reserve: edgeMargin + totalHeight + 4,
+        barHeight: barHeight,
+        textHeight: textHeight,
+        totalHeight: totalHeight,
+        startY: startY,
+        barY: top ? startY + textHeight + 2 : startY,
+        textY: top ? startY : startY + barsHeight + 2
+    };
+}
+
 // ==================== Rendering ====================
 function renderCurrentPage() {
     if (!wasmReady || !renderer) return;
@@ -680,7 +691,9 @@ function applySettings() {
 
     try {
         var m = parseInt(margin.value) || 16;
-        renderer.setMargins(m, m, m, m);
+        var reserve = enableProgressBar.checked ? getStatusBarGeometry(SCREEN_HEIGHT).reserve : m;
+        renderer.setMargins(m, progressPosition.value === 'top' ? Math.max(m, reserve) : m,
+            m, progressPosition.value === 'bottom' ? Math.max(m, reserve) : m);
         renderer.setFontSize(parseInt(fontSize.value) || 34);
         renderer.setInterlineSpace(parseInt(lineHeight.value) || 120);
         renderer.setFontWeight(parseInt(fontWeight.value) || 400);
@@ -704,6 +717,9 @@ function applySettings() {
         var pageCount = renderer.getPageCount();
         if (pageCount > 0) {
             totalPages = pageCount;
+            currentPage = Math.max(0, Math.min(currentPage, totalPages - 1));
+            currentToc = renderer.getToc() || [];
+            updateChapterList();
         }
     } catch (err) {
         console.warn('Error applying settings:', err);
@@ -830,9 +846,8 @@ function setupSettings() {
     optProcessImages.addEventListener('change', updateImageSubControls);
     updateImageSubControls();
 
-    // Status bar sliders (render-only, no applySettings needed)
-    syncInputsRenderOnly(statusFontSize, statusFontSizeNum, 'statusFontSizeValue');
-    syncInputsRenderOnly(statusEdgeMargin, statusEdgeMarginNum, 'statusEdgeMarginValue');
+    syncInputs(statusFontSize, statusFontSizeNum, 'statusFontSizeValue');
+    syncInputs(statusEdgeMargin, statusEdgeMarginNum, 'statusEdgeMarginValue');
     syncInputsRenderOnly(statusSideMargin, statusSideMarginNum, 'statusSideMarginValue');
 
     // Monitor DPI - calculates preview scale based on device DPI
@@ -944,16 +959,24 @@ function setupSettings() {
         renderCurrentPage();
     });
 
-    // Progress bar toggle - re-render to show/hide our custom status bar
+    // Update the page layout when the status bar changes.
     enableProgressBar.addEventListener('change', function() {
         document.getElementById('progressSettings').style.display =
             enableProgressBar.checked ? 'block' : 'none';
+        applySettings();
         renderCurrentPage();
+    });
+
+    [progressPosition, showChapterProgress].forEach(function(el) {
+        el.addEventListener('change', function() {
+            applySettings();
+            renderCurrentPage();
+        });
     });
 
     // All progress bar setting changes trigger re-render
     var progressBarCheckboxes = [
-        progressPosition, showBookProgress, showChapterMarks, showChapterProgress,
+        showBookProgress, showChapterMarks,
         progressFullWidth, showPageXY, showBookPercent, showChapterXY, showChapterPercent
     ];
     progressBarCheckboxes.forEach(function(el) {
@@ -1318,18 +1341,11 @@ function drawProgressBar(imageData, pageNum) {
     var data = imageData.data;
     var width = imageData.width;
     var height = imageData.height;
-    var position = progressPosition.value;
-    var edgeMargin = parseInt(statusEdgeMargin.value) || 0;
     var sideMargin = parseInt(statusSideMargin.value) || 0;
     var fontSize = parseInt(statusFontSize.value) || 14;
     var fullWidth = progressFullWidth.checked;
 
-    var barHeight = 6;
-    var textHeight = fontSize + 4;
-    var totalHeight = barHeight + textHeight + 4;
-    var startY = position === 'top' ? edgeMargin : height - totalHeight - edgeMargin;
-    var barY = position === 'top' ? startY + textHeight + 2 : startY;
-    var textY = position === 'top' ? startY : startY + barHeight + 2;
+    var { barHeight, textHeight, totalHeight, startY, barY, textY } = getStatusBarGeometry(height);
 
     var barStartX = fullWidth ? 0 : sideMargin;
     var barEndX = fullWidth ? width : width - sideMargin;
@@ -1770,6 +1786,7 @@ async function optimizeEpub(file) {
 
     // Process each file in the EPUB
     var files = Object.keys(epubZip.files);
+    var imageRenames = {};
 
     for (var i = 0; i < files.length; i++) {
         var path = files[i];
@@ -1804,9 +1821,22 @@ async function optimizeEpub(file) {
             epubZip.file(path, html);
         }
 
-        // Remove unsupported image formats (can't reliably process in browser, won't display on device)
+        // Remove unsupported image formats (try converting to JPEG first, remove on failure)
         if (settings.processImages && settings.removeUnsupportedImages && /\.(svg|webp|tiff?)$/i.test(path)) {
-            epubZip.remove(path);
+            try {
+                var unsupImgData = await zipFile.async('arraybuffer');
+                var unsupProcessed = await processImage(unsupImgData, settings.maxWidth, settings.grayscale);
+                if (unsupProcessed) {
+                    var unsupJpegPath = path.replace(/\.[^.]+$/, '.jpg');
+                    epubZip.remove(path);
+                    epubZip.file(unsupJpegPath, unsupProcessed);
+                    imageRenames[path] = unsupJpegPath;
+                } else {
+                    epubZip.remove(path);
+                }
+            } catch (e) {
+                epubZip.remove(path);
+            }
             continue;
         }
 
@@ -1815,8 +1845,81 @@ async function optimizeEpub(file) {
             var imgData = await zipFile.async('arraybuffer');
             var processedImg = await processImage(imgData, settings.maxWidth, settings.grayscale);
             if (processedImg) {
-                epubZip.file(path, processedImg);
+                if (/\.(png|bmp|gif)$/i.test(path)) {
+                    var jpegPath = path.replace(/\.[^.]+$/, '.jpg');
+                    epubZip.remove(path);
+                    epubZip.file(jpegPath, processedImg);
+                    imageRenames[path] = jpegPath;
+                } else {
+                    epubZip.file(path, processedImg);
+                }
             }
+        }
+    }
+
+    // Update HTML/XHTML references for renamed images
+    if (Object.keys(imageRenames).length > 0) {
+        var allFiles = Object.keys(epubZip.files);
+        for (var j = 0; j < allFiles.length; j++) {
+            var htmlPath = allFiles[j];
+            if (!/\.(html|xhtml|htm)$/i.test(htmlPath)) continue;
+            var htmlContent = await epubZip.files[htmlPath].async('string');
+            var htmlChanged = false;
+            var renameKeys = Object.keys(imageRenames);
+            for (var ri = 0; ri < renameKeys.length; ri++) {
+                var oldImg = renameKeys[ri];
+                var newImg = imageRenames[oldImg];
+                var oldRef = getRelativePath(htmlPath, oldImg);
+                var newRef = getRelativePath(htmlPath, newImg);
+                if (htmlContent.indexOf(oldRef) !== -1) {
+                    htmlContent = htmlContent.split(oldRef).join(newRef);
+                    htmlChanged = true;
+                }
+            }
+            if (htmlChanged) {
+                epubZip.file(htmlPath, htmlContent);
+            }
+        }
+
+        // Update OPF manifest: rename hrefs and fix media-type
+        for (var k = 0; k < allFiles.length; k++) {
+            var opfPath = allFiles[k];
+            if (!/\.opf$/i.test(opfPath)) continue;
+            var opf = await epubZip.files[opfPath].async('string');
+            var opfRenameKeys = Object.keys(imageRenames);
+            for (var oi = 0; oi < opfRenameKeys.length; oi++) {
+                var oldImg = opfRenameKeys[oi];
+                var newImg = imageRenames[oldImg];
+                var oldHref = getRelativePath(opfPath, oldImg);
+                var newHref = getRelativePath(opfPath, newImg);
+                opf = opf.split(oldHref).join(newHref);
+                // Update id attribute (typically the basename without path)
+                var oldBasename = oldImg.split('/').pop();
+                var newBasename = newImg.split('/').pop();
+                if (oldBasename !== newBasename) {
+                    var oldIdEsc = oldBasename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    var hrefEscForId = newHref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    // Handle either attribute order (id before or after href)
+                    opf = opf.replace(
+                        new RegExp('(<item\\b[^>]*\\bhref="' + hrefEscForId + '"[^>]*?)\\bid="' + oldIdEsc + '"'),
+                        '$1id="' + newBasename + '"'
+                    );
+                    opf = opf.replace(
+                        new RegExp('(<item\\b[^>]*?)\\bid="' + oldIdEsc + '"([^>]*\\bhref="' + hrefEscForId + '")'),
+                        '$1id="' + newBasename + '"$2'
+                    );
+                }
+                var hrefEsc = newHref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                opf = opf.replace(
+                    new RegExp('(<item\\b[^>]*\\bhref="' + hrefEsc + '"[^>]*?)\\bmedia-type="[^"]*"'),
+                    '$1media-type="image/jpeg"'
+                );
+                opf = opf.replace(
+                    new RegExp('(<item\\b[^>]*?)\\bmedia-type="[^"]*"([^>]*\\bhref="' + hrefEsc + '")'),
+                    '$1media-type="image/jpeg"$2'
+                );
+            }
+            epubZip.file(opfPath, opf);
         }
     }
 
@@ -1924,6 +2027,23 @@ async function processImage(imgData, maxWidth, toGrayscale) {
         img.onerror = function() { resolve(null); };
         img.src = URL.createObjectURL(blob);
     });
+}
+
+function getRelativePath(fromFile, toFile) {
+    var fromParts = fromFile.split('/');
+    fromParts.pop(); // remove filename, keep directory
+    var toParts = toFile.split('/');
+
+    var common = 0;
+    while (common < fromParts.length && common < toParts.length && fromParts[common] === toParts[common]) {
+        common++;
+    }
+
+    var ups = fromParts.length - common;
+    var result = [];
+    for (var i = 0; i < ups; i++) result.push('..');
+    for (var j = common; j < toParts.length; j++) result.push(toParts[j]);
+    return result.join('/');
 }
 
 // ==================== Utility Functions ====================

@@ -17,6 +17,8 @@ const fs = require('fs');
 const path = require('path');
 const JSZip = require('jszip');
 const sharp = require('sharp');
+const { validateOptimizerSettings } = require('./settings');
+const { X_LOCATION_MANIFEST_PATH, writeStablePageManifest } = require('./stable-pages');
 
 const MAX_IMAGE_DECODE_WIDTH = 2048;
 const MAX_IMAGE_DECODE_HEIGHT = 3072;
@@ -204,6 +206,8 @@ async function processImage(imgBuffer, maxWidth, toGrayscale) {
  * @returns {object} Stats about the optimization
  */
 async function optimizeEpub(inputPath, outputPath, options) {
+    const errors = validateOptimizerSettings({ optimizer: options });
+    if (errors.length) throw new Error(errors.join('\n'));
     const data = fs.readFileSync(inputPath);
     const originalSize = data.length;
     const epubZip = await JSZip.loadAsync(data);
@@ -343,6 +347,22 @@ async function optimizeEpub(inputPath, outputPath, options) {
                 const oldHref = path.relative(path.dirname(opfPath), oldImg) || path.basename(oldImg);
                 const newHref = path.relative(path.dirname(opfPath), newImg) || path.basename(newImg);
                 opf = opf.split(oldHref).join(newHref);
+                // Update id attribute (typically the basename without path)
+                const oldBasename = path.basename(oldImg);
+                const newBasename = path.basename(newImg);
+                if (oldBasename !== newBasename) {
+                    const oldIdEsc = oldBasename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const hrefEscForId = newHref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    // Handle either attribute order (id before or after href)
+                    opf = opf.replace(
+                        new RegExp('(<item\\b[^>]*\\bhref="' + hrefEscForId + '"[^>]*?)\\bid="' + oldIdEsc + '"'),
+                        '$1id="' + newBasename + '"'
+                    );
+                    opf = opf.replace(
+                        new RegExp('(<item\\b[^>]*?)\\bid="' + oldIdEsc + '"([^>]*\\bhref="' + hrefEscForId + '")'),
+                        '$1id="' + newBasename + '"$2'
+                    );
+                }
                 // Update media-type for converted images (handle either attribute order)
                 const hrefEsc = newHref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
                 opf = opf.replace(
@@ -360,7 +380,33 @@ async function optimizeEpub(inputPath, outputPath, options) {
         }
     }
 
-    const outputBuffer = await epubZip.generateAsync({
+    let stablePageNumbers = null;
+    if (options.stablePageNumbers?.enabled) {
+        try {
+            stablePageNumbers = await writeStablePageManifest(epubZip, options.stablePageNumbers.referenceCharactersPerPage);
+        } catch (error) {
+            throw new Error(`Cannot generate stable pages for ${path.basename(inputPath)}: ${error.message}`);
+        }
+        ops.push({ type: 'generateStablePageNumbers', file: X_LOCATION_MANIFEST_PATH });
+    }
+
+    let outputZip = epubZip;
+    if (stablePageNumbers) {
+        outputZip = new JSZip();
+        const mimetype = epubZip.file('mimetype');
+        if (!mimetype || await mimetype.async('string') !== 'application/epub+zip') {
+            throw new Error('EPUB mimetype must be application/epub+zip');
+        }
+        outputZip.file('mimetype', 'application/epub+zip', { compression: 'STORE', createFolders: false });
+        for (const file of Object.values(epubZip.files)) {
+            if (file.dir || file.name === 'mimetype') continue;
+            outputZip.file(file.name, await file.async('nodebuffer'), {
+                createFolders: false,
+                date: file.date
+            });
+        }
+    }
+    const outputBuffer = await outputZip.generateAsync({
         type: 'nodebuffer',
         compression: 'DEFLATE',
         compressionOptions: { level: 9 }
@@ -381,7 +427,8 @@ async function optimizeEpub(inputPath, outputPath, options) {
         optimizedSize: outputBuffer.length,
         reduction: originalSize - outputBuffer.length,
         reductionPercent: ((1 - outputBuffer.length / originalSize) * 100).toFixed(1),
-        operations: ops
+        operations: ops,
+        stablePageNumbers
     };
 }
 
